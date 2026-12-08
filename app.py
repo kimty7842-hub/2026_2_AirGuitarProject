@@ -1,0 +1,242 @@
+# 실행: streamlit run app.py
+"""🎸 Air Guitar — 웹캠으로 코드를 인식하고, 손을 휘두르면 기타 소리가 납니다.
+
+- 왼손(코드 손): 1~2단계에서 학습한 SVM 이 코드를 인식
+- 오른손(스트로크 손): 위/아래로 휘두르면 스트로크
+- 소리: repo 의 SoundFont(GeneralUser GS) 기타 음색 (불가 시 합성음으로 자동 대체)
+"""
+import inspect
+import time
+
+import streamlit as st
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
+
+from air_guitar_common import DATASET_DIR, HAND_MODEL_PATH, SVM_MODEL_PATH, CHORD_LABELS, TARGET_HAND
+from air_guitar_engine import (
+    AirGuitarProcessor, EngineSettings, ensure_hand_model, load_svm_model,
+)
+from guitar_audio import AudioPlayer, CHORDS, DEFAULT_TONE, TONES, GuitarSynth
+
+st.set_page_config(page_title="Air Guitar", page_icon="🎸", layout="wide")
+
+# Streamlit 버전에 따라 버튼 너비 인자가 다르다 (use_container_width -> width="stretch")
+FULL = ({"width": "stretch"} if "width" in inspect.signature(st.button).parameters
+        else {"use_container_width": True})
+
+st.markdown("""
+<style>
+.block-container { padding-top: 2.2rem; max-width: 1400px; }
+.chord-big { text-align:center; font-size:4.6rem; font-weight:800; line-height:1.1; margin:.2rem 0 .1rem; }
+.chord-big.off { color:#6b7280; }
+.chord-sub { text-align:center; color:#9ba3b4; font-size:.85rem; }
+.chip-row { display:flex; flex-wrap:wrap; gap:6px; margin:.4rem 0 .2rem; }
+.chip { padding:3px 11px; border-radius:14px; background:#202329; border:1px solid #343840;
+        color:#cbd1dc; font-size:.8rem; font-weight:600; }
+.chip.on { background:#123b2b; border-color:#00c875; color:#67edb7; }
+.pill { display:inline-block; padding:2px 10px; border-radius:12px; font-size:.74rem; font-weight:600; }
+.pill.ok { background:#123b2b; color:#67edb7; } .pill.warn { background:#3b2f12; color:#f0c674; }
+.pill.bad { background:#3b1a1a; color:#ff8a8a; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ----------------------------------------------------------------------------
+# 공유 자원 (서버 프로세스에서 한 번만 준비)
+# ----------------------------------------------------------------------------
+@st.cache_resource(show_spinner="기타 소리를 준비하는 중...")
+def get_audio():
+    synth = GuitarSynth("auto")
+    synth.prerender()
+    return synth, AudioPlayer(synth)
+
+
+@st.cache_resource(show_spinner="손 인식 모델을 준비하는 중...")
+def prepare_hand_model():
+    try:
+        ensure_hand_model()
+        return None
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+synth, player = get_audio()
+hand_model_error = prepare_hand_model()
+if hand_model_error:
+    prepare_hand_model.clear()          # 다음 실행 때 다시 시도
+
+if "settings" not in st.session_state:
+    st.session_state.settings = EngineSettings()
+if "last_event" not in st.session_state:
+    st.session_state.last_event = 0
+settings: EngineSettings = st.session_state.settings
+
+svm_loaded, svm_error = load_svm_model()
+svm_ready = svm_loaded is not None
+
+
+# ----------------------------------------------------------------------------
+# ⚙ 기타 설정
+# ----------------------------------------------------------------------------
+@st.dialog("⚙ 기타 설정")
+def settings_dialog():
+    s = settings
+    tones = list(TONES)
+    s.tone = st.selectbox("기타 음색", tones, index=tones.index(s.tone) if s.tone in tones else 0)
+    s.volume = st.slider("볼륨", 0, 100, int(s.volume * 100)) / 100
+    s.strum_sensitivity = st.slider(
+        "스트로크 속도 기준 (낮을수록 살짝만 휘둘러도 연주)", 1.5, 7.0, float(s.strum_sensitivity), 0.5)
+    s.strum_mode = "both" if st.radio(
+        "스트로크 방향", ["아래·위 모두", "아래로만"], horizontal=True,
+        index=0 if s.strum_mode == "both" else 1) == "아래·위 모두" else "down"
+    modes = {"자동 (모델 있으면 손 모양 인식)": "auto", "손 모양 인식 (SVM)": "svm", "수동 선택": "manual"}
+    labels = list(modes)
+    pick = st.radio("코드 입력 방식", labels, index=list(modes.values()).index(s.input_mode))
+    s.input_mode = modes[pick]
+    if s.input_mode == "manual" or (s.input_mode == "auto" and not svm_ready):
+        names = list(CHORD_LABELS.values())
+        s.manual_chord = st.selectbox("수동 코드", names, index=names.index(s.manual_chord) if s.manual_chord in names else 0)
+    s.confidence_threshold = st.slider("코드 인식 최소 신뢰도", 0.10, 0.90, float(s.confidence_threshold), 0.05)
+    outs = {"자동 (PC 스피커 → 안 되면 브라우저)": "auto", "PC 스피커 (이 프로그램이 실행 중인 컴퓨터)": "pc",
+            "브라우저 (약간의 지연)": "browser", "소리 끄기": "off"}
+    pick = st.radio("소리 출력", list(outs), index=list(outs.values()).index(s.output))
+    s.output = outs[pick]
+    s.show_landmarks = st.checkbox("화면에 손 뼈대 표시", value=s.show_landmarks)
+    if st.button("닫기", type="primary", **FULL):
+        st.rerun()
+
+
+# ----------------------------------------------------------------------------
+# 실시간 패널 (0.25초마다 부분 갱신)
+# ----------------------------------------------------------------------------
+def chord_chips(active):
+    chips = "".join(f'<span class="chip {"on" if c == active else ""}">{c}</span>'
+                    for c in CHORD_LABELS.values())
+    return f'<div class="chip-row">{chips}</div>'
+
+
+def live_panel(ctx):
+    proc = ctx.video_processor if ctx is not None else None
+    if proc is None:
+        st.markdown('<div class="chord-big off">—</div>', unsafe_allow_html=True)
+        st.markdown('<div class="chord-sub">카메라 <b>START</b> 를 눌러 시작하세요</div>', unsafe_allow_html=True)
+        st.markdown(chord_chips(None), unsafe_allow_html=True)
+        return
+
+    snap = proc.snapshot()
+    cls = "chord-big" if snap.chord else "chord-big off"
+    st.markdown(f'<div class="{cls}">{snap.chord or "?"}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="chord-sub">신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>',
+                unsafe_allow_html=True)
+    st.markdown(chord_chips(snap.chord), unsafe_allow_html=True)
+
+    last = snap.last_strum
+    if last:
+        arrow = "⬇ 다운" if last["direction"] == "down" else "⬆ 업"
+        st.caption(f"마지막 연주: **{last['chord']}** {arrow} · 총 {snap.strum_count}회 · "
+                   f"코드 손 {'✅' if snap.chord_hand else '❌'} / 스트로크 손 {'✅' if snap.strum_hand else '❌'}")
+    else:
+        st.caption(f"코드 손 {'✅' if snap.chord_hand else '❌'} / 스트로크 손 {'✅' if snap.strum_hand else '❌'}"
+                   f" · 아직 연주 없음")
+    if snap.error:
+        st.warning(snap.error)
+
+    # 브라우저 출력 모드: 새 스트로크를 st.audio 로 자동 재생
+    ev = proc.pop_event(st.session_state.last_event)
+    if ev is not None:
+        st.session_state.last_event = ev["id"]
+        if time.time() - ev["time"] < 1.5:           # 너무 오래된 이벤트는 건너뜀
+            wav = synth.wav_bytes(ev["chord"], ev["direction"], settings.tone, settings.volume)
+            wav += ev["id"].to_bytes(4, "little")     # 같은 소리도 새 파일로 인식시켜 다시 재생
+            st.audio(wav, format="audio/wav", autoplay=True)
+
+
+# ----------------------------------------------------------------------------
+# 화면
+# ----------------------------------------------------------------------------
+st.title("🎸 Air Guitar")
+
+camera_col, chord_col = st.columns([2.5, 1.2])
+
+with camera_col:
+    st.subheader("캠 화면")
+
+    def processor_factory():
+        return AirGuitarProcessor(settings, synth, player)
+
+    ctx = webrtc_streamer(
+        key="air-guitar",
+        mode=WebRtcMode.SENDRECV,
+        video_processor_factory=processor_factory,
+        media_stream_constraints={"video": {"width": {"ideal": 640}, "height": {"ideal": 480}}, "audio": False},
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+        async_processing=True,
+        video_html_attrs={"style": {"width": "100%", "maxWidth": "720px", "borderRadius": "8px"}, "controls": False,
+                          "autoPlay": True, "muted": True},
+    )
+
+    btn1, btn2, btn3 = st.columns([1, 1.2, 1.5])
+    with btn1:
+        playing = settings.enabled
+        if st.button("■ 정지" if playing else "▶ 연주", type="secondary" if playing else "primary", **FULL):
+            settings.enabled = not settings.enabled
+            st.rerun()
+    with btn2:
+        if st.button("⚙ 기타 설정", **FULL):
+            settings_dialog()
+    with btn3:
+        st.caption("🔊 소리 **켜짐**" if settings.enabled else "🔇 소리 꺼짐 — ▶ 연주를 누르세요")
+
+with chord_col:
+    st.subheader("현재 코드")
+    with st.container(border=True):
+        run_every = 0.25 if (ctx is not None and ctx.state.playing) else None
+        st.fragment(run_every=run_every)(live_panel)(ctx)
+
+    st.subheader("소리 테스트")
+    with st.container(border=True):
+        test_chord = st.selectbox("코드", list(CHORD_LABELS.values()), index=4, label_visibility="collapsed")
+        t1, t2 = st.columns(2)
+        direction = None
+        with t1:
+            if st.button("⬇ 다운", **FULL):
+                direction = "down"
+        with t2:
+            if st.button("⬆ 업", **FULL):
+                direction = "up"
+        if direction:
+            st.audio(synth.wav_bytes(test_chord, direction, settings.tone, settings.volume),
+                     format="audio/wav", autoplay=True)
+        st.caption("카메라 없이도 기타 소리를 확인할 수 있어요.")
+
+# ----------------------------------------------------------------------------
+# 상태 / 사용법
+# ----------------------------------------------------------------------------
+with st.expander("사용 방법 · 시스템 상태"):
+    hand_name = {"Left": "왼손", "Right": "오른손", None: "첫 번째 손"}[TARGET_HAND]
+    other = {"Left": "오른손", "Right": "왼손", None: "두 번째 손"}[TARGET_HAND]
+    st.markdown(
+        f"1. 카메라 **START** → 2. **▶ 연주** 누르기 → 3. **{hand_name}** 으로 코드 모양을 잡고 "
+        f"→ 4. **{other}** 을 위/아래로 빠르게 휘두르면 스트로크!  \n"
+        "손이 너무 느리면 ⚙ 기타 설정에서 *스트로크 속도 기준*을 낮추세요.")
+
+    def pill(text, kind):
+        return f'<span class="pill {kind}">{text}</span>'
+
+    rows = [
+        ("코드 분류 모델", pill("로드됨", "ok") if svm_ready else pill("없음 → 수동 코드 모드", "warn"),
+         f"{len(svm_loaded[1])}개 코드: {', '.join(svm_loaded[1])}" if svm_ready else (svm_error or "")),
+        ("손 인식 모델", pill("준비됨", "ok") if not hand_model_error else pill("다운로드 실패", "bad"),
+         str(HAND_MODEL_PATH.name) if not hand_model_error else hand_model_error),
+        ("소리 엔진", pill("SoundFont" if "SoundFont" in synth.backend_name else "합성음 대체",
+                          "ok" if "SoundFont" in synth.backend_name else "warn"),
+         synth.backend_name + (f" — {synth.backend_error}" if synth.backend_error else "")),
+        ("PC 스피커 출력", pill("사용 가능", "ok") if player.available else pill("불가 → 브라우저 재생", "warn"),
+         player.error or "pygame.mixer"),
+    ]
+    for name, badge, detail in rows:
+        st.markdown(f"**{name}** &nbsp; {badge} &nbsp; <span style='color:#9ba3b4;font-size:.8rem'>{detail}</span>",
+                    unsafe_allow_html=True)
+    if not svm_ready:
+        st.info("`1_collect_data.py` 로 손 모양 데이터를 모으고 `2_train_model.py` 로 학습하면 "
+                f"`{SVM_MODEL_PATH.relative_to(DATASET_DIR.parent)}` 가 생겨 손 모양 자동 인식이 켜집니다. "
+                "그 전에는 ⚙ 설정의 '수동 코드'로 스트로크 연주를 체험할 수 있습니다.")

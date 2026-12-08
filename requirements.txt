@@ -1,0 +1,11 @@
+streamlit>=1.37
+streamlit-webrtc>=0.60
+mediapipe
+opencv-python
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+pygame
+pyfluidsynth
