@@ -1,12 +1,15 @@
-# 실행: streamlit run app.py
+# 실행: streamlit run app0.py
 """🎸 Air Guitar — 웹캠으로 코드를 인식하고, 손을 휘두르면 기타 소리가 납니다.
 
 - 왼손(코드 손): 1~2단계에서 학습한 SVM 이 코드를 인식
 - 오른손(스트로크 손): 위/아래로 휘두르면 스트로크
 - 소리: repo 의 SoundFont(GeneralUser GS) 기타 음색 (불가 시 합성음으로 자동 대체)
+- 필요한 모델 파일(hand_landmarker.task, SVM 모델)은 화면에서 직접 업로드할 수 있습니다.
 """
 import inspect
+import os
 import time
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -88,6 +91,113 @@ settings: EngineSettings = st.session_state.settings
 
 svm_loaded, svm_error = load_svm_model()
 svm_ready = svm_loaded is not None
+
+
+# ----------------------------------------------------------------------------
+# 📁 모델 파일 업로드
+# ----------------------------------------------------------------------------
+def _upload_password():
+    """Secrets 에 UPLOAD_PASSWORD 가 설정돼 있으면 업로드 시 비밀번호를 요구한다."""
+    try:
+        return st.secrets.get("UPLOAD_PASSWORD")
+    except Exception:
+        return None
+
+
+def _validate_hand_model(data: bytes):
+    # .task 파일은 zip 묶음이라 'PK' 로 시작한다
+    if len(data) < 1024 or data[:2] != b"PK":
+        return "hand_landmarker.task 파일이 아닌 것 같아요 (zip 형식이어야 합니다)."
+    return None
+
+
+def _validate_svm_model(data: bytes):
+    if len(data) == 0:
+        return "빈 파일이에요."
+    return None
+
+
+def _reload_models():
+    """업로드 후 캐시된 로드 결과를 비워 새 파일을 다시 읽게 한다."""
+    prepare_hand_model.clear()
+    for name in ("clear", "cache_clear"):
+        fn = getattr(load_svm_model, name, None)
+        if callable(fn):
+            fn()
+
+
+def _save_upload(data: bytes, target: Path, validator):
+    """반환: 'saved' | 'same' | 오류 메시지(str)"""
+    err = validator(data)
+    if err:
+        return err
+    target = Path(target)
+    try:
+        if target.exists() and target.read_bytes() == data:
+            return "same"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)         # 쓰는 도중 읽히는 일이 없도록 한 번에 교체
+        return "saved"
+    except Exception as exc:
+        return f"저장 실패: {type(exc).__name__}: {exc}"
+
+
+def upload_section(expanded: bool):
+    with st.expander("📁 필요 파일 업로드 (모델 파일)", expanded=expanded):
+        msg = st.session_state.pop("upload_msg", None)
+        if msg:
+            st.success(msg)
+
+        pw = _upload_password()
+        if pw:
+            typed = st.text_input("업로드 비밀번호", type="password")
+            if typed != pw:
+                st.info("비밀번호를 입력하면 업로드할 수 있어요.")
+                return
+        else:
+            st.warning(
+                "SVM 모델(.pkl/.joblib)은 불러올 때 코드가 실행될 수 있는 형식이에요. "
+                "공개 배포 앱이라면 Secrets 에 `UPLOAD_PASSWORD` 를 설정해 아무나 올리지 못하게 하세요.")
+
+        c1, c2 = st.columns(2)
+
+        with c1:
+            hand_ok = HAND_MODEL_PATH.exists() and not hand_model_error
+            st.markdown(f"**손 인식 모델** `{HAND_MODEL_PATH.name}` &nbsp; "
+                        + ('<span class="pill ok">있음</span>' if hand_ok else '<span class="pill bad">없음</span>'),
+                        unsafe_allow_html=True)
+            up_hand = st.file_uploader("hand_landmarker.task 올리기", key="up_hand")
+
+        with c2:
+            st.markdown(f"**코드 분류 모델** `{SVM_MODEL_PATH.name}` &nbsp; "
+                        + ('<span class="pill ok">있음</span>' if svm_ready else '<span class="pill warn">없음</span>'),
+                        unsafe_allow_html=True)
+            up_svm = st.file_uploader(f"{SVM_MODEL_PATH.name} 올리기", key="up_svm")
+
+        saved = []
+        for up, target, validator, label in (
+            (up_hand, HAND_MODEL_PATH, _validate_hand_model, "손 인식 모델"),
+            (up_svm, SVM_MODEL_PATH, _validate_svm_model, "코드 분류 모델"),
+        ):
+            if up is None:
+                continue
+            result = _save_upload(up.getvalue(), target, validator)
+            if result == "saved":
+                saved.append(label)
+            elif result != "same":
+                st.error(f"{label}: {result}")
+
+        if saved:
+            _reload_models()
+            st.session_state["upload_msg"] = (
+                f"{', '.join(saved)} 업로드 완료. 카메라가 켜져 있다면 STOP 후 다시 START 하세요.")
+            st.rerun()
+
+        st.caption(
+            "※ Streamlit Community Cloud 는 앱이 재부팅/재배포되면 업로드한 파일이 사라져요. "
+            "계속 쓰려면 파일을 GitHub 저장소의 dataset/ 폴더에 커밋하세요.")
 
 
 # ----------------------------------------------------------------------------
@@ -190,6 +300,9 @@ def live_panel(ctx):
 # ----------------------------------------------------------------------------
 st.title("🎸 Air Guitar")
 
+# 필요한 파일이 없거나 손 인식 모델 준비에 실패했으면 업로드 영역을 펼쳐서 보여준다
+upload_section(expanded=bool(hand_model_error) or not svm_ready)
+
 camera_col, chord_col = st.columns([2.5, 1.2])
 
 with camera_col:
@@ -260,7 +373,7 @@ with st.expander("사용 방법 · 시스템 상태"):
     rows = [
         ("코드 분류 모델", pill("로드됨", "ok") if svm_ready else pill("없음 → 수동 코드 모드", "warn"),
          f"{len(svm_loaded[1])}개 코드: {', '.join(svm_loaded[1])}" if svm_ready else (svm_error or "")),
-        ("손 인식 모델", pill("준비됨", "ok") if not hand_model_error else pill("다운로드 실패", "bad"),
+        ("손 인식 모델", pill("준비됨", "ok") if not hand_model_error else pill("준비 실패", "bad"),
          str(HAND_MODEL_PATH.name) if not hand_model_error else hand_model_error),
         ("소리 엔진", pill("SoundFont" if "SoundFont" in synth.backend_name else "합성음 대체",
                           "ok" if "SoundFont" in synth.backend_name else "warn"),
