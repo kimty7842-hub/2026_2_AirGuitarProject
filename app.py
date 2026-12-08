@@ -125,7 +125,8 @@ def live_panel(ctx):
     snap = proc.snapshot()
     cls = "chord-big" if snap.chord else "chord-big off"
     st.markdown(f'<div class="{cls}">{snap.chord or "?"}</div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="chord-sub">신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>',
+    mode_txt = ("🟠 수동 코드 (모델 미사용)" if snap.mode == "수동" else "🟢 SVM 모델로 인식 중") if snap.mode else ""
+    st.markdown(f'<div class="chord-sub">{mode_txt}<br>신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>',
                 unsafe_allow_html=True)
     st.markdown(chord_chips(snap.chord), unsafe_allow_html=True)
 
@@ -236,6 +237,10 @@ with st.expander("사용 방법 · 시스템 상태"):
     for name, badge, detail in rows:
         st.markdown(f"**{name}** &nbsp; {badge} &nbsp; <span style='color:#9ba3b4;font-size:.8rem'>{detail}</span>",
                     unsafe_allow_html=True)
+    st.markdown("**모델 파일 위치 확인**")
+    st.code(f"찾는 경로: {SVM_MODEL_PATH}\n존재 여부: {SVM_MODEL_PATH.exists()}", language="text")
+    files = sorted(DATASET_DIR.glob("*")) if DATASET_DIR.exists() else []
+    st.caption("dataset 폴더 내용: " + (", ".join(f"{f.name} ({f.stat().st_size // 1024}KB)" for f in files) or "비어 있음"))
     if not svm_ready:
         st.info("`1_collect_data.py` 로 손 모양 데이터를 모으고 `2_train_model.py` 로 학습하면 "
                 f"`{SVM_MODEL_PATH.relative_to(DATASET_DIR.parent)}` 가 생겨 손 모양 자동 인식이 켜집니다. "

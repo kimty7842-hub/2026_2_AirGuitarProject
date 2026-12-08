@@ -198,6 +198,7 @@ class SharedState:
     last_strum: dict | None = None        # {"chord","direction","time","id"}
     velocity: float = 0.0
     error: str | None = None
+    mode: str = ""                         # 'SVM' | '수동'
 
 
 class AirGuitarProcessor(VideoProcessorBase):
@@ -426,6 +427,7 @@ class AirGuitarProcessor(VideoProcessorBase):
             st.chord, st.confidence, st.top3 = chord, confidence, top3
             st.chord_hand, st.strum_hand = chord_hand is not None, strum_hand is not None
             st.status, st.velocity = status, velocity
+            st.mode = "수동" if use_manual else "SVM"
             if fps is not None:
                 st.fps = fps
 
@@ -439,12 +441,15 @@ class AirGuitarProcessor(VideoProcessorBase):
 
     def _overlay(self, img, chord, confidence, direction, enabled, has_strum):
         h, w = img.shape[:2]
-        cv2.rectangle(img, (10, 10), (230, 92), (35, 35, 35), -1)
+        cv2.rectangle(img, (10, 10), (230, 112), (35, 35, 35), -1)
         text = chord if chord else "UNKNOWN"
         color = (0, 255, 0) if chord else (0, 0, 255)
         cv2.putText(img, f"CHORD: {text}", (20, 42), cv2.FONT_HERSHEY_SIMPLEX, .75, color, 2, cv2.LINE_AA)
         cv2.putText(img, f"CONF: {confidence * 100:.0f}%", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, .55,
                     (0, 255, 255), 1, cv2.LINE_AA)
+        manual = self.state.mode == "수동"
+        cv2.putText(img, "INPUT: MANUAL (no model)" if manual else "INPUT: SVM MODEL", (20, 98),
+                    cv2.FONT_HERSHEY_SIMPLEX, .5, (0, 165, 255) if manual else (0, 255, 0), 1, cv2.LINE_AA)
         last = self.state.last_strum
         if last is not None and time.time() - last["time"] < 0.35:
             arrow = "DOWN" if last["direction"] == "down" else "UP"
