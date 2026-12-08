@@ -10,6 +10,7 @@ from __future__ import annotations
 import pickle
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -153,6 +154,8 @@ class AirGuitarProcessor(VideoProcessorBase):
         self.state = SharedState()
         self.events: deque = deque(maxlen=16)   # 브라우저 재생용 이벤트
         self._event_id = 0
+        self._last_err_msg = ""
+        self._last_err_t = 0.0
 
         self.model = None
         self.class_names: list[str] = []
@@ -273,6 +276,25 @@ class AirGuitarProcessor(VideoProcessorBase):
 
     # -- 프레임 처리 -----------------------------------------------------------
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        """어떤 예외가 나도 영상이 멈추지 않도록 감싸고, 오류는 화면에 표시한다."""
+        try:
+            return self._process(frame)
+        except Exception as exc:
+            now = time.time()
+            msg = f"프레임 처리 오류: {type(exc).__name__}: {exc}"
+            if msg != self._last_err_msg or now - self._last_err_t > 5:
+                traceback.print_exc()             # 콘솔(터미널)에도 전체 오류를 남긴다
+                self._last_err_msg, self._last_err_t = msg, now
+            with self.lock:
+                self.state.error = msg
+                self.state.status = "오류 발생 (아래 메시지 확인)"
+            self.history.clear()
+            img = cv2.flip(frame.to_ndarray(format="bgr24"), 1)
+            cv2.putText(img, "PROCESSING ERROR", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, .8,
+                        (0, 0, 255), 2, cv2.LINE_AA)
+            return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+    def _process(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
         img = cv2.flip(img, 1)                    # 학습 때와 같은 거울 모드
         height, width = img.shape[:2]
