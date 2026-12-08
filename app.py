@@ -9,6 +9,7 @@ import inspect
 import time
 
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
 from air_guitar_common import DATASET_DIR, HAND_MODEL_PATH, SVM_MODEL_PATH, CHORD_LABELS, TARGET_HAND
@@ -29,6 +30,7 @@ st.markdown("""
 .chord-big { text-align:center; font-size:4.6rem; font-weight:800; line-height:1.1; margin:.2rem 0 .1rem; }
 .chord-big.off { color:#6b7280; }
 .chord-sub { text-align:center; color:#9ba3b4; font-size:.85rem; }
+.chord-detail { text-align:left; color:#9ba3b4; font-size:.8rem; margin-top:.5rem; }
 .chip-row { display:flex; flex-wrap:wrap; gap:6px; margin:.4rem 0 .2rem; }
 .chip { padding:3px 11px; border-radius:14px; background:#202329; border:1px solid #343840;
         color:#cbd1dc; font-size:.8rem; font-weight:600; }
@@ -38,6 +40,20 @@ st.markdown("""
 .pill.bad { background:#3b1a1a; color:#ff8a8a; }
 </style>
 """, unsafe_allow_html=True)
+
+# 브라우저 자동 번역(Chrome 등)이 0.25초마다 갱신되는 텍스트 노드를 <font> 로 감싸면
+# React 가 "removeChild ... not a child of this node" 오류를 낸다 → 번역을 막는다.
+components.html(
+    "<script>"
+    "try{const d=window.parent.document;"
+    "d.documentElement.setAttribute('translate','no');"
+    "d.documentElement.classList.add('notranslate');"
+    "if(!d.querySelector('meta[name=google][content=notranslate]')){"
+    "const m=d.createElement('meta');m.name='google';m.content='notranslate';d.head.appendChild(m);}"
+    "}catch(e){}"
+    "</script>",
+    height=0,
+)
 
 
 # ----------------------------------------------------------------------------
@@ -114,37 +130,48 @@ def chord_chips(active):
     return f'<div class="chip-row">{chips}</div>'
 
 
+def render_block(inner_html):
+    """패널 전체를 하나의 markdown 요소로 그려 DOM 구조(요소 개수)를 항상 일정하게 유지한다."""
+    st.markdown(f'<div translate="no" class="notranslate">{inner_html}</div>', unsafe_allow_html=True)
+
+
 def live_panel(ctx):
     proc = ctx.video_processor if ctx is not None else None
     if proc is None:
-        st.markdown('<div class="chord-big off">—</div>', unsafe_allow_html=True)
-        st.markdown('<div class="chord-sub">카메라 <b>START</b> 를 눌러 시작하세요</div>', unsafe_allow_html=True)
-        st.markdown(chord_chips(None), unsafe_allow_html=True)
+        render_block(
+            '<div class="chord-big off">—</div>'
+            '<div class="chord-sub">카메라 <b>START</b> 를 눌러 시작하세요</div>'
+            + chord_chips(None)
+        )
         return
 
     snap = proc.snapshot()
     cls = "chord-big" if snap.chord else "chord-big off"
-    st.markdown(f'<div class="{cls}">{snap.chord or "?"}</div>', unsafe_allow_html=True)
     mode_txt = ("🟠 수동 코드 (모델 미사용)" if snap.mode == "수동" else "🟢 SVM 모델로 인식 중") if snap.mode else ""
-    st.markdown(f'<div class="chord-sub">{mode_txt}<br>신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>',
-                unsafe_allow_html=True)
-    st.markdown(chord_chips(snap.chord), unsafe_allow_html=True)
+
+    details = []
     if snap.mode == "SVM" and snap.chord_hand:
         if not snap.feat_ok:
-            st.caption("⚠ 손 특징 추출 실패 (손이 너무 작거나 일부만 보임)")
+            details.append("⚠ 손 특징 추출 실패 (손이 너무 작거나 일부만 보임)")
         else:
             top = " · ".join(f"{n} {p * 100:.0f}%" for n, p in snap.top3) or "-"
             warn = " ⚠ 학습 데이터와 크게 다름" if snap.ood > 6 else ""
-            st.caption(f"예측 Top3: {top}  \n특징 이탈도 {snap.ood:.1f}{warn}")
+            details.append(f"예측 Top3: {top}<br>특징 이탈도 {snap.ood:.1f}{warn}")
 
+    hands = (f"코드 손 {'✅' if snap.chord_hand else '❌'} / 스트로크 손 {'✅' if snap.strum_hand else '❌'}")
     last = snap.last_strum
     if last:
         arrow = "⬇ 다운" if last["direction"] == "down" else "⬆ 업"
-        st.caption(f"마지막 연주: **{last['chord']}** {arrow} · 총 {snap.strum_count}회 · "
-                   f"코드 손 {'✅' if snap.chord_hand else '❌'} / 스트로크 손 {'✅' if snap.strum_hand else '❌'}")
+        details.append(f"마지막 연주: <b>{last['chord']}</b> {arrow} · 총 {snap.strum_count}회 · {hands}")
     else:
-        st.caption(f"코드 손 {'✅' if snap.chord_hand else '❌'} / 스트로크 손 {'✅' if snap.strum_hand else '❌'}"
-                   f" · 아직 연주 없음")
+        details.append(f"{hands} · 아직 연주 없음")
+
+    render_block(
+        f'<div class="{cls}">{snap.chord or "?"}</div>'
+        f'<div class="chord-sub">{mode_txt}<br>신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>'
+        + chord_chips(snap.chord)
+        + f'<div class="chord-detail">{"<br>".join(details)}</div>'
+    )
     if snap.error:
         st.warning(snap.error)
 

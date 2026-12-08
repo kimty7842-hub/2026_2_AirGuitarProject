@@ -1,0 +1,16 @@
+{
+  "model_type": "SVM-RBF",
+  "model_version": 1,
+  "feature_count": 92,
+  "class_names": [
+    "Am7",
+    "Bm",
+    "C",
+    "D",
+    "Em",
+    "F",
+    "G"
+  ],
+  "csv_path": "C:\\python\\Zzz\\dataset\\left_hand_chords_v2.csv",
+  "accuracy": 0.9928741092636579
+}
