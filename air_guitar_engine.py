@@ -199,6 +199,8 @@ class SharedState:
     velocity: float = 0.0
     error: str | None = None
     mode: str = ""                         # 'SVM' | '수동'
+    ood: float = 0.0                       # 학습 데이터 대비 특징 이탈도(최대 |z|)
+    feat_ok: bool = True                   # 특징 추출 성공 여부
 
 
 class AirGuitarProcessor(VideoProcessorBase):
@@ -213,6 +215,8 @@ class AirGuitarProcessor(VideoProcessorBase):
         self.events: deque = deque(maxlen=16)   # 브라우저 재생용 이벤트
         self._event_id = 0
         self._last_err_msg = ""
+        self._feat_ok = True
+        self._ood = 0.0
         self._last_err_t = 0.0
 
         self.model = None
@@ -297,8 +301,15 @@ class AirGuitarProcessor(VideoProcessorBase):
         feats = extract_hand_features(hand, width, height)
         if feats is None:
             self.history.clear()
+            self._feat_ok = False
             return None, 0.0, []
+        self._feat_ok = True
         row = np.asarray([[feats[c] for c in FEATURE_COLUMNS]], dtype=np.float32)
+        try:    # 학습 데이터 분포에서 얼마나 벗어났는지(표준화 후 최대 절댓값)
+            z = self.model.named_steps["scaler"].transform(self.model.named_steps["imputer"].transform(row))
+            self._ood = float(np.max(np.abs(z)))
+        except Exception:
+            self._ood = 0.0
         probs = self.model.predict_proba(row)[0]
         self.history.append(probs)
         smooth = np.mean(np.stack(self.history), axis=0)
@@ -428,6 +439,7 @@ class AirGuitarProcessor(VideoProcessorBase):
             st.chord_hand, st.strum_hand = chord_hand is not None, strum_hand is not None
             st.status, st.velocity = status, velocity
             st.mode = "수동" if use_manual else "SVM"
+            st.ood, st.feat_ok = self._ood, self._feat_ok
             if fps is not None:
                 st.fps = fps
 

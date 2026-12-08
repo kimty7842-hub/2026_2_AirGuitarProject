@@ -95,7 +95,7 @@ def settings_dialog():
     if s.input_mode == "manual" or (s.input_mode == "auto" and not svm_ready):
         names = list(CHORD_LABELS.values())
         s.manual_chord = st.selectbox("수동 코드", names, index=names.index(s.manual_chord) if s.manual_chord in names else 0)
-    s.confidence_threshold = st.slider("코드 인식 최소 신뢰도", 0.10, 0.90, float(s.confidence_threshold), 0.05)
+    s.confidence_threshold = st.slider("코드 인식 최소 신뢰도", 0.05, 0.90, float(s.confidence_threshold), 0.05)
     outs = {"자동 (PC 스피커 → 안 되면 브라우저)": "auto", "PC 스피커 (이 프로그램이 실행 중인 컴퓨터)": "pc",
             "브라우저 (약간의 지연)": "browser", "소리 끄기": "off"}
     pick = st.radio("소리 출력", list(outs), index=list(outs.values()).index(s.output))
@@ -129,6 +129,13 @@ def live_panel(ctx):
     st.markdown(f'<div class="chord-sub">{mode_txt}<br>신뢰도 {snap.confidence * 100:.0f}% · {snap.status}</div>',
                 unsafe_allow_html=True)
     st.markdown(chord_chips(snap.chord), unsafe_allow_html=True)
+    if snap.mode == "SVM" and snap.chord_hand:
+        if not snap.feat_ok:
+            st.caption("⚠ 손 특징 추출 실패 (손이 너무 작거나 일부만 보임)")
+        else:
+            top = " · ".join(f"{n} {p * 100:.0f}%" for n, p in snap.top3) or "-"
+            warn = " ⚠ 학습 데이터와 크게 다름" if snap.ood > 6 else ""
+            st.caption(f"예측 Top3: {top}  \n특징 이탈도 {snap.ood:.1f}{warn}")
 
     last = snap.last_strum
     if last:
