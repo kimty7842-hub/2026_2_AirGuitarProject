@@ -57,20 +57,77 @@ def ensure_hand_model():
     return HAND_MODEL_PATH
 
 
+_MODEL_CACHE: dict = {}
+
+
+def _probe(model) -> None:
+    """저장된 모델이 지금 환경에서 실제로 예측 가능한지 점검 (버전 불일치 조기 발견)."""
+    model.predict_proba(np.zeros((1, len(FEATURE_COLUMNS)), dtype=np.float32))
+
+
+def _retrain_from_csv():
+    """수집 CSV 로 지금 환경의 scikit-learn 에 맞게 다시 학습해 저장한다."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    mod = sys.modules.get("train_model_step2")
+    if mod is None:
+        path = Path(__file__).resolve().parent / "2_train_model.py"
+        spec = importlib.util.spec_from_file_location("train_model_step2", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["train_model_step2"] = mod
+        spec.loader.exec_module(mod)
+    df = mod.load_dataset()
+    X, y = df[FEATURE_COLUMNS], df["label"].astype(str)
+    model = mod.create_model()
+    model.fit(X, y)
+    class_names = [str(c) for c in model.named_steps["classifier"].classes_]
+    import sklearn
+    saved = {"model": model, "feature_columns": FEATURE_COLUMNS, "class_names": class_names,
+             "model_version": 1, "feature_count": len(FEATURE_COLUMNS),
+             "sklearn_version": sklearn.__version__}
+    with SVM_MODEL_PATH.open("wb") as f:
+        pickle.dump(saved, f, protocol=pickle.HIGHEST_PROTOCOL)
+    return model, class_names
+
+
 def load_svm_model():
-    """(model, class_names) 또는 (None, 오류메시지)."""
+    """(model, class_names) 또는 (None, 오류메시지). 결과는 파일 수정시각 기준으로 캐시."""
+    mtime = SVM_MODEL_PATH.stat().st_mtime if SVM_MODEL_PATH.exists() else None
+    if _MODEL_CACHE.get("mtime", object()) == mtime and "result" in _MODEL_CACHE:
+        return _MODEL_CACHE["result"]
+    result = _load_svm_model_uncached()
+    new_mtime = SVM_MODEL_PATH.stat().st_mtime if SVM_MODEL_PATH.exists() else None
+    _MODEL_CACHE.update(mtime=new_mtime, result=result)
+    return result
+
+
+def _load_svm_model_uncached():
     if not SVM_MODEL_PATH.exists():
         return None, f"학습된 모델이 없습니다: {SVM_MODEL_PATH.name} (2_train_model.py 실행 필요)"
+    problem = None
     try:
         with SVM_MODEL_PATH.open("rb") as f:
             saved = pickle.load(f)
         if list(saved["feature_columns"]) != FEATURE_COLUMNS:
-            return None, "모델의 특징 구조가 현재 코드와 다릅니다. 다시 학습하세요."
-        if not hasattr(saved["model"], "predict_proba"):
-            return None, "모델이 predict_proba 를 지원하지 않습니다."
-        return (saved["model"], [str(c) for c in saved["class_names"]]), None
+            problem = "모델의 특징 구조가 현재 코드와 다릅니다."
+        elif not hasattr(saved["model"], "predict_proba"):
+            problem = "모델이 predict_proba 를 지원하지 않습니다."
+        else:
+            _probe(saved["model"])
+            return (saved["model"], [str(c) for c in saved["class_names"]]), None
+    except Exception as exc:        # 예: scikit-learn 버전이 달라 'SimpleImputer ... _fill_dtype'
+        problem = f"저장된 모델을 쓸 수 없습니다 ({type(exc).__name__}: {exc})"
+
+    # 자동 복구: 같은 CSV 로 지금 환경에서 재학습
+    try:
+        model, names = _retrain_from_csv()
+        _probe(model)
+        return (model, names), None
     except Exception as exc:
-        return None, f"모델 로딩 실패: {type(exc).__name__}: {exc}"
+        return None, (f"{problem} 자동 재학습도 실패: {type(exc).__name__}: {exc} "
+                      f"→ 2_train_model.py 를 다시 실행하세요.")
 
 
 # ----------------------------------------------------------------------------

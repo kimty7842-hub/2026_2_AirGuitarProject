@@ -138,6 +138,7 @@ def train():
         "class_names": class_names,
         "model_version": 1,
         "feature_count": len(FEATURE_COLUMNS),
+        "sklearn_version": __import__("sklearn").__version__,
     }
     with SVM_MODEL_PATH.open("wb") as f:
         pickle.dump(saved, f, protocol=pickle.HIGHEST_PROTOCOL)
